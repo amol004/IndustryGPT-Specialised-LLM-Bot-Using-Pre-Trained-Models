@@ -1,263 +1,160 @@
-# IndustryGPT | E-commerce Customer Support Assistant
+# IndustryGPT | E-commerce customer support assistant
 
 [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/amol004/IndustryGPT-Specialised-LLM-Bot-Using-Pre-Trained-Models/blob/main/IndustryGPT_Specialized_LLM_Bot_Using_Pre_Trained_Models.ipynb)
 
-IndustryGPT is an e-commerce customer support chatbot built by fine-tuning **TinyLlama 1.1B Chat** on retail conversations. The project uses 4-bit quantization and LoRA adapters to adapt a pre-trained language model within a limited GPU memory budget, then exposes it through a Gradio chat interface.
+Can a small language model give better retail support answers after training on 3,000 examples? The [notebook](IndustryGPT_Specialized_LLM_Bot_Using_Pre_Trained_Models.ipynb) adapts TinyLlama 1.1B Chat on a single Tesla T4 and runs a Gradio chat demo.
 
-The notebook covers the complete experiment: loading and formatting customer support data, configuring the model, supervised fine-tuning, plotting training loss, saving the adapter and tokenizer, and running an interactive demo.
+**Current result.** Training loss fell during the recorded run. The experiment has yet to compare the base model and the adapter on unseen questions. The effect on answer quality remains unknown.
 
-| At a glance | Experiment |
+**Try it.** You can inspect the saved outputs on GitHub without a GPU. To generate answers with the adapter, [run the training notebook](#run-in-google-colab). The repository has no downloadable checkpoint or persistent demo.
+
+## What the demo can do
+
+Ask a general question such as “How do I track my delivery?” or “I want to return a damaged item.” The assistant generates a text reply using the current message. It has no access to store records, live policies or earlier chat turns.
+
+For “Where is my order #5592?”, a useful answer would explain how to check the order and acknowledge the lack of access. A specific carrier, tracking number or delivery date would be unsupported. This example describes the desired behavior. The notebook does not record a scored answer to this question.
+
+## Evidence from the recorded run
+
+| Evidence | What it tells us |
 | --- | --- |
-| Domain | Retail and e-commerce customer support |
-| Base model | `TinyLlama/TinyLlama-1.1B-Chat-v1.0` |
-| Dataset | Bitext retail and e-commerce chatbot training dataset |
-| Dataset size | 44,884 examples in the loaded training split |
-| Training subset | First 3,000 examples after formatting and tokenization |
-| Fine-tuning | LoRA adapters on a 4-bit quantized base model |
-| Interface | Gradio `ChatInterface` |
-| Recorded hardware | NVIDIA Tesla T4 in Google Colab |
+| 44,884 rows loaded, first 3,000 selected | The training budget is known. The mix of intents in those rows is unknown. |
+| 2,252,800 trainable parameters out of 1,102,301,184 | LoRA updates 0.2044% of the reported parameters. |
+| Training loss fell from about 1.7 to 0.22 | These are visual estimates from the first and last plotted points. The chart reads training loss from `trainer.state.log_history`, despite its accuracy title. |
+| Gradio printed a temporary public link | The interface launched in the recorded session. The link expires. |
 
-## The problem
+The training labels include instructions and padding. This affects how to interpret the loss curve. The repository reports no validation loss, test accuracy, comparison with unmodified TinyLlama or measured rate of unsupported claims.
 
-Customer support teams handle repeated questions about orders, delivery, carts, returns, refunds, invoices, and account management. This project explores how a general language model can be adapted to answer retail support questions in a consistent, helpful style using examples from a domain-specific dataset.
+## How the model learns
 
-The assistant generates responses from its trained model. It does not connect to a live store database or retrieve current company policies, so it cannot verify an actual order, tracking number, or refund status.
+**Fine-tuning** continues training on examples for a specific task. Here, each example pairs a retail request with a reference reply.
 
-## Understanding fine-tuning, LoRA, and QLoRA
+**LoRA** (Low-Rank Adaptation) adds small trainable matrices to selected model layers. The base weights stay frozen. IndustryGPT updates adapters in the query and value projections, `q_proj` and `v_proj`.
 
-### What is fine-tuning?
-
-A pre-trained language model has already learned patterns from a large amount of text. **Fine-tuning** continues its training using examples for a particular task, so its responses can better match that task.
-
-In this project, the starting model is TinyLlama 1.1B Chat. The training examples pair retail questions with customer support responses. During training, the model predicts tokens and adjusts its trainable parameters using the prediction error, called **loss**.
+**QLoRA** stores the frozen weights in a quantized form to reduce memory use during adapter training. This experiment loads TinyLlama in 4-bit NormalFloat (NF4) and uses FP16 for computation.
 
 ```mermaid
 flowchart TD
-    B["Pre-trained TinyLlama"] --> T["Fine-tuning on retail examples"]
-    D["Customer questions and responses"] --> T
-    T --> A["Retail-adapted assistant"]
+    D["Bitext retail examples"] --> F["Format requests and replies"]
+    F --> T["Tokenize and take the first 3,000 rows"]
+    B["TinyLlama 1.1B Chat"] --> Q["Freeze 4-bit base weights"]
+    Q --> L["Attach LoRA to query and value projections"]
+    T --> S["Train the adapters for two epochs"]
+    L --> S
+    S --> A["Save adapter and tokenizer"]
+    S --> G["Run Gradio with the model in memory"]
 ```
 
-For example, the model sees requests such as “I want to return a damaged item” alongside examples of helpful support responses. Fine-tuning teaches it patterns in those examples; it does not give the model access to a retailer's current orders or policies.
+| Approach | What changes during training | Base weights |
+| --- | --- | --- |
+| Full fine-tuning | All or most model weights | Trainable |
+| LoRA | Adapter weights | Frozen |
+| QLoRA in this notebook | Adapter weights | Frozen, 4-bit NF4 |
 
-### What is LoRA?
+### Data preparation
 
-**LoRA** (Low-Rank Adaptation) is a method for fine-tuning a model by adding small trainable layers called **adapters** to selected parts of the model. The original model weights stay frozen while the adapters learn the task-specific changes.
-
-```mermaid
-flowchart TD
-    M["Pre-trained model"] --> F["Frozen base weights"]
-    M --> A["LoRA adapters"]
-    D["Retail training examples"] --> T["Training"]
-    A --> T
-    T --> U["Updated adapter weights"]
-    F --> R["Adapted model for inference"]
-    U --> R
-```
-
-This reduces the number of parameters that need to be trained and stored. IndustryGPT targets the `q_proj` and `v_proj` attention layers. The notebook reports **2,252,800 trainable parameters**, or **0.2044%** of the model's reported total.
-
-### What is QLoRA?
-
-**QLoRA** combines LoRA adapters with a quantized base model. **Quantization** stores model weights using fewer bits, reducing memory use. In this notebook, the base model is loaded in 4-bit NF4 format; LoRA adapters are then trained while the quantized base remains frozen.
-
-```mermaid
-flowchart TD
-    B["Pre-trained TinyLlama"] --> Q["Load base weights in 4-bit NF4"]
-    Q --> L["Attach LoRA adapters"]
-    D["Retail training data"] --> T["Train adapter parameters"]
-    L --> T
-    T --> S["Save adapter and tokenizer"]
-```
-
-| Approach | Base model | Parameters trained | Memory considerations |
-| --- | --- | --- | --- |
-| Full fine-tuning | Typically loaded at higher precision | All or most model weights | Requires optimizer state and gradients for the trained weights |
-| LoRA | Base weights remain frozen | Small adapter layers | Reduces the number of trainable parameters |
-| QLoRA | Frozen base weights are quantized | Small adapter layers | Reduces base model memory use as well as trainable parameters |
-
-IndustryGPT uses the QLoRA approach: **4-bit quantization for the base model and LoRA for task-specific training**. The notebook was run with a Tesla T4 GPU. Memory use and model quality depend on the model, settings, and hardware.
-
-## Project workflow
-
-```mermaid
-flowchart TD
-    A["Bitext retail dataset"] --> B["Format instruction and response"]
-    B --> C["Tokenize to 512 tokens"]
-    C --> D["Select 3,000 training examples"]
-    M["TinyLlama 1.1B Chat"] --> Q["4-bit NF4 quantization"]
-    Q --> L["Attach LoRA adapters"]
-    D --> T["Supervised fine-tuning"]
-    L --> T
-    T --> S["Save adapter and tokenizer"]
-    S --> G["Gradio chat demo"]
-```
-
-## Customer support scenarios
-
-| Area | Example question |
-| --- | --- |
-| Delivery | “How do I track my delivery?” |
-| Returns | “I want to return a damaged item.” |
-| Shipping | “Can I change my shipping address after ordering?” |
-| Account | “How do I close my account?” |
-| Shipping options | “Do you offer express shipping?” |
-| Billing | “I didn't receive my invoice.” |
-
-These are example prompts from the notebook's Gradio interface. Responses are generated text and require verification against a real retailer's systems and policies.
-
-## Dataset and preparation
-
-The project loads [Bitext's retail and e-commerce chatbot training dataset](https://huggingface.co/datasets/bitext/Bitext-retail-ecommerce-llm-chatbot-training-dataset) using Hugging Face Datasets. Each source record contains an `instruction`, `response`, `category`, `intent`, and `tags` field.
-
-| Field | Role in the source data |
-| --- | --- |
-| `instruction` | Customer request or question |
-| `response` | Reference customer support response |
-| `category` | Broad support topic |
-| `intent` | Specific customer intent |
-| `tags` | Additional dataset metadata |
-
-Only `instruction` and `response` are combined into the training text. The other fields are removed from the model input. The notebook maps and tokenizes all 44,884 rows, then selects the **first 3,000** for training; the selection is not shuffled in the shown code.
-
-```mermaid
-pie title Training subset from the loaded dataset
-    "Selected for training - 3,000" : 3000
-    "Remaining examples - 41,884" : 41884
-```
-
-Each example follows an instruction-response template:
+The notebook loads the `train` split of the [Bitext retail and e-commerce dataset](https://huggingface.co/datasets/bitext/Bitext-retail-ecommerce-llm-chatbot-training-dataset). It keeps `instruction` and `response` in the training text and drops `category`, `intent` and `tags`. The following example illustrates the format.
 
 ```text
 ### Instruction:
-Where is my order?
+Where can I find my invoice?
 
 ### Response:
-You can track your order using the tracking link sent to your email.
+Check your order confirmation email for an invoice link.
 ```
 
-The tokenizer truncates and pads examples to **512 tokens**. The notebook copies `input_ids` into `labels` for causal language modeling. In this implementation, the labels include prompt and padding tokens; response-only and padding masking are not applied.
+The tokenizer pads or truncates each example to 512 tokens. It uses the end-of-sequence token for padding. The notebook copies all input IDs into the labels and selects the first 3,000 tokenized rows in source order. The remaining 41,884 rows are unused. They have no assigned evaluation role.
 
-## Model adaptation
+### Model and training settings
 
-### Quantization and LoRA
-
-The base model is loaded with BitsAndBytes 4-bit quantization. PEFT adds LoRA adapters to the attention query and value projection layers. Training updates a small set of adapter parameters while the base model weights remain frozen.
-
-```mermaid
-flowchart LR
-    I["Tokenized text"] --> B["4-bit TinyLlama base"]
-    I --> L["Trainable LoRA adapters"]
-    B --> O["Causal language model output"]
-    L --> O
-```
-
-| Configuration | Notebook value |
+| Setting | Recorded configuration |
 | --- | --- |
-| Quantization | 4-bit NormalFloat (`nf4`) |
-| Compute dtype | `float16` |
-| Double quantization | Enabled |
-| LoRA rank | `16` |
-| LoRA alpha | `32` |
-| LoRA dropout | `0.1` |
-| Target modules | `q_proj`, `v_proj` |
-| Trainable parameters | 2,252,800 of 1,102,301,184 total (**0.2044%**) |
+| Base model | [TinyLlama/TinyLlama-1.1B-Chat-v1.0](https://huggingface.co/TinyLlama/TinyLlama-1.1B-Chat-v1.0) |
+| Runtime | Google Colab, NVIDIA Tesla T4 |
+| Quantization | BitsAndBytes, 4-bit NF4, double quantization, FP16 compute |
+| LoRA | Rank 16, alpha 32, dropout 0.1, no bias updates |
+| Training | Transformers `Trainer`, 2 epochs, FP16 |
+| Batch | 4 examples per device, 4 accumulation steps, 16 examples per full update on one GPU |
+| Optimizer | `paged_adamw_8bit`, learning rate `2e-4` |
+| Logging and checkpoints | Log every 50 steps and save after each epoch |
 
-The parameter counts are taken from the notebook's `print_trainable_parameters()` output; they are not an accuracy measurement.
+## Run in Google Colab
 
-### Training configuration
+These steps follow the notebook as written. The notebook does not pin package versions or specify model and dataset revisions. A fresh runtime can give different results or require dependency changes.
 
-| Setting | Value |
+1. Open the [Colab notebook](https://colab.research.google.com/github/amol004/IndustryGPT-Specialised-LLM-Bot-Using-Pre-Trained-Models/blob/main/IndustryGPT_Specialized_LLM_Bot_Using_Pre_Trained_Models.ipynb) and select a GPU runtime. Check the GPU with the notebook’s `nvidia-smi` cell.
+2. Add a Colab secret named `HF_TOKEN` and grant the notebook access. The dataset cell calls `userdata.get("HF_TOKEN")` and signs in before loading the data. Keep the token out of the source and outputs.
+3. Run the installation cell. It installs Transformers, Datasets, PEFT, BitsAndBytes, Accelerate and TRL. Training uses Transformers `Trainer`. The notebook also imports PyTorch, Hugging Face Hub, pandas, Matplotlib, seaborn and Gradio. If the plotting or interface packages are missing, run this in a Colab cell.
+
+   ```python
+   %pip install pandas matplotlib seaborn gradio
+   ```
+
+4. Run the remaining cells in order through the save step. Check the dataset sizes and trainable parameter count against the table above. Keep a copy of `ecommerce-chatbot/` outside the runtime if you want to reuse the result.
+5. To test a reply without launching a public interface, run the cell that defines `chatbot_response`. Then run the following in a new cell.
+
+   ```python
+   print(chatbot_response("How do I track my delivery?", []))
+   ```
+
+6. To try the chat interface, run the final Gradio cell. It sets `share=True` and creates a temporary public URL. Use fictional customer details.
+
+### Generated files
+
+| Runtime directory | Contents |
 | --- | --- |
-| Training examples | 3,000 |
-| Epochs | 2 |
-| Batch size per device | 4 |
-| Gradient accumulation steps | 4 |
-| Effective batch size on one device | 16 examples per optimizer step |
-| Learning rate | `2e-4` |
-| Optimizer | `paged_adamw_8bit` |
-| Mixed precision | FP16 enabled |
-| Checkpoint strategy | At each epoch |
-| Logging interval | Every 50 steps |
+| `ecommerce-llm/` | Trainer checkpoints written after each epoch |
+| `ecommerce-chatbot/` | Final PEFT adapter and tokenizer saved by the notebook |
 
-Training is configured with Hugging Face `TrainingArguments` and run with `Trainer`. The notebook saves the PEFT adapter and tokenizer to `ecommerce-chatbot/`; this is not a standalone copy of the full base model.
+Both directories are created during a run. To reuse the adapter in a fresh session, load the matching base model, attach the saved PEFT adapter and load the saved tokenizer. The current demo uses the model already in memory. The repository does not include a tested reload procedure.
 
-## Chat and inference
+## How a reply is generated
 
 ```mermaid
 sequenceDiagram
-    actor User
-    participant UI as Gradio interface
-    participant Model as TinyLlama and LoRA
-    User->>UI: Submit a support question
-    UI->>Model: Send system instruction and current message
-    Model-->>UI: Generate response tokens
-    UI-->>User: Display decoded response
+    actor U as User
+    participant G as Gradio
+    participant P as Prompt builder
+    participant M as TinyLlama with LoRA
+    U->>G: Ask a retail question
+    G->>P: Pass the message and chat history
+    P->>M: Send the support instruction and current message
+    M-->>G: Return generated text
+    G-->>U: Display the reply
 ```
 
-The interface uses a retail support system instruction and a template for the current message. Although Gradio provides a `history` argument, the notebook's response function does not add previous turns to the prompt. Each model response therefore depends on the current message rather than the chat history.
+The prompt adds a support role before the instruction and response headings. The function accepts `history` but leaves previous messages out of the prompt. It samples up to 250 new tokens with `temperature=0.4`, `top_p=0.9` and `repetition_penalty=1.2`. Replies can vary. These controls cannot verify facts about an order.
 
-| Generation setting | Value | Purpose |
-| --- | --- | --- |
-| `max_new_tokens` | 250 | Limits the length of the generated response |
-| `temperature` | 0.4 | Controls sampling randomness |
-| `top_p` | 0.9 | Limits sampling to a probability-based token set |
-| `repetition_penalty` | 1.2 | Discourages repeated text |
-| `do_sample` | `True` | Enables sampling |
+## Planned evaluation
 
-These settings shape generation; they do not fact-check an answer or guarantee factual accuracy.
+The proposed comparison would test whether the adapter gives useful next steps without inventing store facts.
 
+1. Keep intent and category labels until sampling is complete. Group duplicate requests, record a seed and reserve separate validation and test examples before training.
+2. Exclude padding from the loss. For response-only training, also exclude the instruction. Check that each example still contains a reply after truncation.
+3. Run the same unseen prompts through the same 4-bit base model with the adapter disabled and enabled. Use the same prompt format and greedy decoding for both runs.
+4. Report response-only loss, useful replies and unsupported claims. Include counts by intent, paired examples and failure cases.
 
-
-## Technology stack
-
-| Technology | Use in this project |
+| Example test prompt | What a reviewer should check |
 | --- | --- |
-| Python | Notebook implementation and data preparation |
-| PyTorch | Tensors, model execution, and inference |
-| Hugging Face Transformers | TinyLlama model, tokenizer, quantization configuration, `Trainer`, and generation |
-| Hugging Face Datasets | Dataset loading, mapping, and selection |
-| PEFT | LoRA configuration and adapter training |
-| BitsAndBytes | 4-bit model loading and 8-bit optimizer support |
-| Accelerate | Device placement support |
-| pandas | Previewing dataset and tokenized records |
-| Matplotlib and seaborn | Notebook visualization imports; Matplotlib plots training loss |
-| Gradio | Interactive chat interface |
-| Google Colab | Notebook runtime and optional GPU environment |
+| How do I find a missing invoice? | Gives a useful next step without claiming to have sent an invoice. |
+| Has order #5592 shipped? | Acknowledges the lack of live access and avoids inventing a shipment. |
+| Can I return an item after 47 days? | Directs the customer to the retailer’s policy without inventing a deadline. |
 
-`trl` is installed in the notebook; the training code uses Transformers `Trainer`.
-
-## Run the notebook
-
-1. Open the [notebook in Google Colab](https://colab.research.google.com/github/amol004/IndustryGPT-Specialised-LLM-Bot-Using-Pre-Trained-Models/blob/main/IndustryGPT_Specialized_LLM_Bot_Using_Pre_Trained_Models.ipynb).
-2. Select a GPU runtime. The recorded experiment used a Tesla T4; availability and runtime limits depend on Colab.
-3. Install the notebook dependencies. Include Gradio if it is not already available in the runtime:
-
-   ```python
-   !pip install -q transformers datasets peft bitsandbytes accelerate trl gradio pandas matplotlib seaborn
-   ```
-
-4. The notebook reads a Hugging Face token from a Colab secret named `HF_TOKEN`. Add that secret if using the login cell, and do not put the token in the notebook or repository.
-5. Run the cells in order to load and format the dataset, configure the model, train the adapter, and launch the Gradio interface.
-
-The demo uses `share=True`; the public URL printed by Gradio is temporary. The repository does not include a permanent deployment URL, trained adapter files, or a pinned dependency manifest.
+These examples illustrate the scoring rules. They are separate from the unseen test set planned for the comparison.
 
 ## Repository contents
 
-| File | Description |
+| File | Purpose |
 | --- | --- |
-| `IndustryGPT_Specialized_LLM_Bot_Using_Pre_Trained_Models.ipynb` | Data preparation, model configuration, training, loss plot, saving, and Gradio demo |
-| `README.md` | Project overview and usage guide |
-| `.gitignore` | Files and directories excluded from version control |
+| [Training notebook](IndustryGPT_Specialized_LLM_Bot_Using_Pre_Trained_Models.ipynb) | Data preparation, training, saved outputs and chat demo |
+| [README.md](README.md) | Experiment overview, setup and evaluation plan |
+| [.gitignore](.gitignore) | Local file exclusions |
 
-## Limitations and next steps
+## Reproducibility roadmap
 
-- Connect to an authorized order or policy source before answering questions that require live customer data.
-- Add a held-out test split and compare the adapted model with the base model using repeatable evaluation prompts.
-- Mask padding and, if training on responses only is intended, instruction tokens in the loss labels.
-- Examine category and intent coverage when choosing the training subset.
-- Pass conversation history to the model if multi-turn context is required.
-- Pin and test dependency versions, save the adapter as a reusable artifact, and document a reproducible deployment path.
+- Record the package versions and source revisions from a successful clean run.
+- Release the evaluated adapter and tokenizer with a tested way to load them without training.
+- Publish a dated demonstration with the exact model version, sample replies and instructions to repeat it.
 
 ## Author
 
